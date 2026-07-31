@@ -1,0 +1,391 @@
+Ui      := 'github.com/gab-language/cgab@0.1.4' .use 'cui'
+Atoms   := 'github.com/gab-language/cgab@0.1.4' .use 'Atoms'
+Json    := 'github.com/gab-language/cgab@0.1.4' .use 'Json'
+
+(ok, mode) := Process.args.at 0
+
+mode := ok .then(() :: mode.to\message).or cli:
+
+TodosAtom := Atoms.make []
+LinesAtom := Atoms.make []
+TagsAtom  := Atoms.make []
+
+Todos := { atom\wrapper: TodosAtom }
+
+Colors := {
+  none: 0x00000000
+  bg: 0xff161821
+  fg: 0xffcdd6f5
+  bg\hl: 0xff272c42
+  fg\hl: 0xffc6c8d1
+  r: 0xfff38ba9
+  o: 0xfffab388
+  y: 0xfff9e2b0
+  g: 0xffa6e3a2
+  b: 0xff89b4fb
+  i: 0xff94e2d6
+  v: 0xffcba6f8
+}
+
+<!:.def(
+  Todos?
+  (todo) :: do
+    self.atom\wrapper.atom\swap(ts :: ts .cons todo)
+    self
+  end)
+
+atom\deref: .def (Todos?, () :: self.atom\wrapper.atom\deref)
+
+ByteStream := stream\byte: .defclass (
+  stream\source:
+  default:
+  {
+    seq\init: _ :: do
+      (ok byte) := self.stream\source.stream\recv 1
+      (ok nil: byte)
+    end
+    seq\next: _ :: do
+      (ok byte) := self.stream\source.stream\recv 1
+      (ok nil: byte)
+    end
+  })
+
+ByteStream.t.defseq
+
+count:.deftransducer(
+ () 
+    :: (r, acc, xs, n)
+        :: do
+          n := n++
+          (n, r.reduce\step(acc, xs*, n))
+        end, 0)
+
+todo\stream\xf := Transducers.map(bin :: bin.as\string.unwrap)
+  |> Transducers.split('\n')
+  |> Transducers.map(r :: r.join(""))
+  |> Transducers.count
+  |> Transducers.tap((line, n) :: LinesAtom.atom\swap(lines :: lines.put(n, line)))
+  |> Transducers.filter(s :: s.has\sub "TODO")
+  |> Transducers.map((s, n) :: do
+    (l, r) := s.split 'TODO' .unwrap
+
+    (r n)
+  end)
+  |> Transducers.map((s, n) :: do
+    (ok, l, r) := s.split ':'
+    l := l.to\stream\split(' ').collect([] Transducers.filter(s :: s.is\blank.!))
+    l.each(tag :: TagsAtom.atom\swap(tags :: tags.put(tag)))
+    { tags: l desc: r, line: n }
+  end)
+
+
+model := { tags: [], todos: [], selected: 0, filter\tag: nil: window\start: 0, window\len: 2, time: 0, context\len: 10 }
+
+getnexttag: .defcase {
+  nil:
+  (m) :: m.tags.seq\init
+  Strings.t
+  (m) :: m.tags.seq\next self
+}
+
+[model.?].defmodule {
+  select\up: () :: do
+    next := (self.selected > 0).and(self.selected--).or(self.selected)
+    nextwindow := (next < self.window\start).and(self.window\start--).or(self.window\start)
+    self
+      .put(selected: next)
+      .put(window\start: nextwindow)
+  end
+  select\down: () :: do
+    todos := self.todos
+    next := (self.selected < (todos.len - 1)).and(self.selected++).or(self.selected)
+    nextwindow := (next >= (self.window\start + self.window\len)).and(self.window\start++).or(self.window\start)
+    self
+      .put(selected: next)
+      .put(window\start: nextwindow)
+  end
+  context\inc: () :: self.put_by(context\len: v :: v++)
+  context\dec: () :: self.put_by(context\len: v :: v--)
+  window\inc: () :: self.put_by(window\len: v :: v++)
+  window\dec: () :: self.put_by(window\len: v :: v--)
+  tag\next: () :: do
+    (ok nx) := self.filter\tag.getnexttag(self)
+
+    ok
+      .and(self.put(filter\tag: nx))
+      .or(self.put(filter\tag: nil:))
+  end
+  todo\xf: () :: do
+    model := self
+    self.filter\tag.then () :: do
+      Transducers.filter(todo :: todo.tags.any(t :: t == model.filter\tag))
+    end
+  end
+  export: () :: do
+    stream := Io.Files.make("todos.json" "").unwrap
+
+    self
+      .todos
+      .pipe(
+        stream
+        Transducers.map(todo :: todo.to\json)
+        |> Transducers.interpose ',\n')
+
+    "Export $ todos.".sprintf(self.todos.len).println
+  end
+}
+
+handle\keydown: .defcase {
+  k: (ev model) :: do
+    model.select\up(model)
+  end
+  j: (ev model) :: do
+    model.select\down(model)
+  end
+  e: (ev model) :: do
+    Fibers.make () :: model.export
+
+    model
+  end
+  n: (ev model) :: model
+      .tag\next
+      .put(window\start: 0)
+      .put(selected: 0)
+  >: (ev model) :: model
+      .context\inc
+      .window\inc
+      .put(window\start: 0)
+      .put(selected: 0)
+  <: (ev model) :: model
+      .context\dec
+      .window\dec
+      .put(window\start: 0)
+      .put(selected: 0)
+  Messages.t
+  (ev model) :: do
+    #'Unhandled event $\n'.sprintf(ev).eprintln
+    model
+  end
+}
+
+handle\keyup: .defcase {
+  Messages.t
+  (ev model) :: model
+}
+
+handle\key: .defcase {
+  down: (msg ev model) :: msg.handle\keyup(ev model)
+  up: (msg ev model) :: msg.handle\keydown(ev model)
+}
+
+handle\type: .defcase {
+  tick:  (ev model) :: do
+    # Tick time
+    model.put_via_by(time: t :: t++)
+  end
+  mouse: (ev model) :: do
+    model
+  end
+  key:   (ev model) :: do
+    keymsg := ev.at 1 .unwrap .to\message
+    down := ev.at 0 .unwrap
+    down.handle\key(keymsg ev model)
+  end
+}
+
+app\controller: .def (
+  model?
+  (type ev*) :: do
+    type.handle\type(ev self)
+  end)
+
+filter := (model) :: do
+  tag := model.filter\tag
+  tag 
+    .then(() :: do
+      [
+        [box: { bg: Colors.none, w\g: 10 } []]
+        [
+          text: { bg: Colors.bg\hl, fg: Colors.fg\hl, size: 20 }
+          "Filtering by tag:"
+        ]
+        [
+          text: { p\x: 9 bg: Colors.bg\hl, fg: Colors.r, size: 20 }
+          tag
+        ]
+      ]
+    end)
+    .or []
+end
+
+context := (model) :: do
+  i := model.selected
+  (ok, todo) := model.todos.at i
+
+  ok
+    .then(() :: do
+      n := Ranges.make(todo.line - model.context\len, todo.line + model.context\len)
+
+      Lines := LinesAtom.atom\deref
+      
+      [[
+        box:
+        {
+          bg: Colors.none
+        }
+        n
+          .collect(
+            []
+            Transducers.map(line :: (Lines.at line, line))
+            |> Transducers.filter(ok :: ok.ok)
+            |> Transducers.map((_, line, num) :: do
+              fg := (num == todo.line).and(Colors.y).or(Colors.b)
+              [text: { bg: Colors.none, fg: fg } line]
+            end)
+          )
+      ]]
+    end)
+    .or []
+end
+
+app\view: .def (
+  model?
+  () :: do
+    model := self
+    todos := model.todos.slice(model.window\start, model.window\start + model.window\len)
+    [
+      [
+        box:
+        {
+          bg: Colors.bg
+          w\r: 100
+          h\r: 50
+        }
+        [
+          [
+            box:
+            { p\y: 21 p\x: 9 layout: horizontal: w\g: 1 bg: Colors.bg\hl, fg: Colors.fg\hl, align\y: center: }
+            [
+              [
+                text:
+                {  bg: Colors.bg\hl, fg: Colors.fg\hl, size: 30 }
+                "TODOs $-$ of $.".sprintf(model.window\start, model.window\start + model.window\len, model.todos.len)
+              ]
+              filter.(model)*
+            ]
+          ]
+          [
+            box:
+            { layout: horizontal: w\g: 1 h\g: 1 }
+            [
+              [
+                box: { bg: Colors.bg, h\g: 1, w\g: 1 } 
+                todos.map((todo i) :: do
+                  bg := (i + model.window\start == model.selected).and(Colors.bg\hl).or(Colors.none)
+                  [
+                    box:
+                    {
+                      id: '$$'.sprintf(todo.desc, i).to\message
+                      bg: bg
+                      p\y: 21
+                      w\g: 1
+                      h\g: 1
+                      transition\duration: 2
+                    }
+                    [
+                      [
+                        box:
+                        { layout: horizontal:, bg: Colors.none }
+                        todo.tags.map(tag :: [text: { p\x: 9, bg: Colors.none, fg: Colors.r} tag])
+                      ]
+                      [
+                        text:
+                        {
+                          bg: Colors.none
+                          fg: Colors.fg
+                          size: 20
+                        }
+                        todo.desc
+                      ]
+                    ]
+                  ]
+                end)
+              ]
+            ]
+          ]
+        ]
+      ]
+      [
+        box:
+        {
+          bg: Colors.bg
+          w\r: 100
+          h\r: 50
+        }
+        [
+          [
+            text:
+            { p\y: 21 p\x: 9 align: center: w\r: 100 bg: Colors.bg\hl, fg: Colors.fg\hl, size: 30 }
+            "Context"
+          ]
+          context.(model)*
+        ]
+      ]
+    ]
+  end)
+
+do_ui := (type) :: do
+  (events, app) := (Channels.make, Channels.make)
+
+  Ui
+    .run(type events app)
+    .unwrap
+
+  events
+    .pipe(
+      app,
+      Transducers.take_until((e t key) :: do
+        (e == key:) & ((key == "escape") | (key == "q"))
+      end)
+#|> Transducers.tap((args*) :: args.eprintln)
+      |> Transducers.reduce(
+        model
+        (model, args*) :: model
+                    .put(todos: Todos.atom\deref.collect([] model.todo\xf))
+                    .put(tags: TagsAtom.atom\deref)
+                    .app\controller (args*))
+#|> Transducers.tap((app) :: app.eprintln)
+      |> Transducers.map(app :: app.app\view)
+    )
+
+    app.close
+    events.close
+end
+
+stream := ByteStream.make(Io.stdin)
+
+launch: .defcase {
+  gui: () :: do
+    Fibers.make () :: stream.pipe(Todos todo\stream\xf)
+
+    do_ui.(gui:) 
+  end
+  tui: () :: do
+    Fibers.make () :: stream.pipe(Todos todo\stream\xf)
+
+    do_ui.(tui:)
+  end
+  cli: () :: do
+    job := Fibers.make () :: do
+      stream.pipe(
+        Todos
+        # Add a transducer step to just print out a json-ified version of each todo
+        todo\stream\xf
+        |> Transducers.tap (t :: t.to\json.println))
+    end
+
+    job.await
+  end
+}
+
+mode.launch
